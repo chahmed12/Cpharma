@@ -9,6 +9,7 @@ from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
+from apps.core.services.document_service import validate_document_file
 from .models import CustomUser, DoctorProfile, PharmacistProfile
 from .services.otp_service import OTPService
 
@@ -75,17 +76,15 @@ class RegisterSerializer(serializers.ModelSerializer):
     # ── Validateurs champ par champ ───────────────────────────────────────────
 
     def validate(self, data):
-        # Vérifier que l'email a été validé par OTP
         email = data.get("email", "").strip().lower()
-        if email and not OTPService.is_verified(email, "register"):
+        if not OTPService.is_verified(email, "register"):
             raise serializers.ValidationError(
-                {"email": "L'adresse email n'a pas été vérifiée par OTP."}
+                {"email": "Veuillez vérifier votre adresse e-mail par code OTP avant de vous inscrire."}
             )
-                
-        # Vérifications spécifiques au rôle Pharmacien
+
         role = data.get("role", "")
         if role == CustomUser.Role.PHARMACIEN:
-            required_pharma = ["cin_numero", "numero_autorisation", "nom_pharmacie", "gouvernorat", "adresse", "matricule_fiscal"]
+            required_pharma = ["nom_pharmacie", "gouvernorat", "adresse"]
             errors = {}
             for field in required_pharma:
                 if not data.get(field):
@@ -94,6 +93,26 @@ class RegisterSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(errors)
 
         return data
+
+    def _validate_kyc_document(self, value):
+        if value:
+            try:
+                return validate_document_file(value)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(list(exc.messages)[0])
+        return value
+
+    def validate_document_cin(self, value):
+        return self._validate_kyc_document(value)
+
+    def validate_document_cnom(self, value):
+        return self._validate_kyc_document(value)
+
+    def validate_document_autorisation(self, value):
+        return self._validate_kyc_document(value)
+
+    def validate_document_patente(self, value):
+        return self._validate_kyc_document(value)
 
     def validate_image(self, value):
         if value:
@@ -117,14 +136,11 @@ class RegisterSerializer(serializers.ModelSerializer):
         return value
 
     def validate_password(self, value: str) -> str:
-        """
-        Déclenche tous les AUTH_PASSWORD_VALIDATORS configurés dans settings.py
-        en plus du min_length déclaré sur le champ.
-        """
+        """Applique les validateurs de robustesse Django (min_length=10, etc.)."""
         try:
             validate_password(value)
         except DjangoValidationError as exc:
-            raise serializers.ValidationError(list(exc.messages)) from exc
+            raise serializers.ValidationError(list(exc.messages))
         return value
 
     def validate_email(self, value: str) -> str:

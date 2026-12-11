@@ -1,8 +1,7 @@
 from django.contrib import admin
-from django.urls import path, include
-from django.contrib.auth.decorators import login_required
-from django.views.static import serve
-from django.conf import settings
+from django.urls import include, path
+
+from apps.core.views import MediaProtectedView
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -11,13 +10,5 @@ urlpatterns = [
     path("api/", include("apps.consultations.urls")),
     path("api/", include("apps.prescriptions.urls")),
     path("api/", include("apps.payments.urls")),
-    path(
-        "media/prescriptions/<path:path>",
-        login_required(serve),
-        {"document_root": settings.MEDIA_ROOT / "prescriptions"},
-    ),
+    path("media/<path:path>", MediaProtectedView.as_view(), name="protected-media"),
 ]
-
-if settings.DEBUG:
-    from django.conf.urls.static import static
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

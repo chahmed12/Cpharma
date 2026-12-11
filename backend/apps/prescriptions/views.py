@@ -1,37 +1,38 @@
-import json
 import base64
 import hashlib
+import json
+import logging
 
-from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from rest_framework import viewsets, permissions, status
+from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.parsers import MultiPartParser, JSONParser
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
+
+from apps.consultations.models import Consultation
+from apps.core.audit import log_action
+from apps.core.models import AuditLog
 from apps.core.permissions import IsVerified
+from apps.core.services.document_service import detect_mime_from_bytes
 from .models import Prescription
 from .serializers import PrescriptionSerializer
-from apps.core.audit import log_action
-
-import logging
 
 logger = logging.getLogger(__name__)
+
+MAX_PDF_SIZE = 10 * 1024 * 1024  # 10 Mo
 
 
 def verify_rsa_signature(public_key_b64: str, signature_b64: str, data: dict) -> bool:
     """
     Vérifie la signature RSA-PSS avec la clé publique du médecin.
-    L'algorithme correspond au Web Crypto API : RSA-PSS / SHA-256 / saltLength=32.
-
-    FIX : On distingue maintenant InvalidSignature (fausse signature) des erreurs
-    techniques (clé corrompue, base64 invalide) au lieu de les masquer toutes.
+    Algorithme aligné Web Crypto API : RSA-PSS / SHA-256 / saltLength=32.
     """
     try:
-        # Gérer les deux formats : Base64 brut ou PEM
         if public_key_b64.startswith("-----BEGIN"):
             lines = public_key_b64.strip().split("\n")
             pub_bytes = base64.b64decode("".join(lines[1:-1]))
@@ -51,19 +52,54 @@ def verify_rsa_signature(public_key_b64: str, signature_b64: str, data: dict) ->
             hashes.SHA256(),
         )
         return True
-
     except InvalidSignature:
-        # Signature mathématiquement incorrecte : le document a peut-être été altéré
-        logger.warning(
-            "Signature RSA-PSS invalide — le contenu de l'ordonnance ne correspond pas à la signature."
-        )
+        logger.warning("Signature RSA-PSS invalide pour l'ordonnance.")
         return False
-
-    except Exception as e:
-        # Erreur technique (base64 corrompu, clé invalide, etc.)
-        # On remonte l'exception plutôt que de la masquer silencieusement
-        logger.error(f"Erreur technique lors de la vérification PKI : {e}")
+    except Exception as exc:
+        logger.error("Erreur technique lors de la vérification PKI : %s", exc)
         raise
+
+
+def _parse_ordonnance_payload(raw_ordonnance) -> tuple[dict | None, Response | None]:
+    if not raw_ordonnance:
+        return None, Response(
+            {"detail": "ordonnance_data requis."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if isinstance(raw_ordonnance, dict):
+        return raw_ordonnance, None
+    try:
+        parsed = json.loads(raw_ordonnance)
+    except (json.JSONDecodeError, TypeError):
+        return None, Response({"detail": "JSON invalide."}, status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(parsed, dict):
+        return None, Response(
+            {"detail": "ordonnance_data doit être un objet JSON."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return parsed, None
+
+
+def _validate_pdf_and_hash(pdf_file, client_hash: str) -> Response | None:
+    if pdf_file.size == 0:
+        return Response({"detail": "Fichier PDF vide."}, status=status.HTTP_400_BAD_REQUEST)
+    if pdf_file.size > MAX_PDF_SIZE:
+        return Response(
+            {"detail": "Fichier trop grand (max 10 Mo)."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    mime = detect_mime_from_bytes(pdf_file.read(2048))
+    if mime != "application/pdf":
+        return Response({"detail": "Fichier PDF invalide."}, status=status.HTTP_400_BAD_REQUEST)
+    pdf_file.seek(0)
+    computed_hash = hashlib.sha256(pdf_file.read()).hexdigest()
+    pdf_file.seek(0)
+    if computed_hash != client_hash:
+        return Response(
+            {"detail": "Hash PDF incohérent. Le document a peut-être été altéré."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return None
 
 
 class PrescriptionViewSet(viewsets.ModelViewSet):
@@ -73,6 +109,10 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        if user.role == "ADMIN":
+            return Prescription.objects.all().select_related(
+                "consultation", "consultation__patient", "consultation__medecin"
+            )
         if user.role == "PHARMACIEN":
             return Prescription.objects.filter(
                 consultation__pharmacien=user
@@ -84,71 +124,32 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
         )
 
     def create(self, request):
-        """
-        Reçoit l'ordonnance, vérifie la signature PKI et enregistre.
-        Le sha256_hash est recalculé côté backend à partir du PDF uploadé.
-        """
-        raw_ordonnance = request.data.get("ordonnance_data")
-        if not raw_ordonnance:
+        """Reçoit l'ordonnance, vérifie la signature PKI et enregistre le snapshot de clé."""
+        if request.user.role != "MEDECIN":
             return Response(
-                {"detail": "ordonnance_data requis."},
+                {"detail": "Seul un médecin peut créer une ordonnance."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        ordonnance_data, err_resp = _parse_ordonnance_payload(request.data.get("ordonnance_data"))
+        if err_resp:
+            return err_resp
+
+        signature = (request.data.get("signature") or "").strip()
+        client_hash = (request.data.get("sha256_hash") or "").strip()
+        if not signature or not client_hash:
+            return Response(
+                {"detail": "signature et sha256_hash sont obligatoires."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            ordonnance_data = json.loads(raw_ordonnance)
-        except (json.JSONDecodeError, TypeError):
-            return Response(
-                {"detail": "JSON invalide."}, status=status.HTTP_400_BAD_REQUEST
-            )
-
-        if not isinstance(ordonnance_data, dict):
-            return Response(
-                {"detail": "ordonnance_data doit être un objet JSON."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        signature = request.data.get("signature")
-        client_hash = request.data.get("sha256_hash")
         pdf_file = request.FILES.get("pdf")
-
-        # ── 0. Validation du fichier PDF (SEC-03) ─────────────────────────────
         if pdf_file:
-            import magic
+            pdf_err = _validate_pdf_and_hash(pdf_file, client_hash)
+            if pdf_err:
+                return pdf_err
 
-            MAX_PDF_SIZE = 10 * 1024 * 1024  # 10 Mo
-            if pdf_file.size > MAX_PDF_SIZE:
-                return Response(
-                    {"detail": "Fichier trop grand (max 10 Mo)."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            mime = magic.from_buffer(pdf_file.read(2048), mime=True)
-            if mime != "application/pdf":
-                return Response(
-                    {"detail": "Fichier PDF invalide."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            pdf_file.seek(0)
-
-        # ── 1. Vérification du hash PDF ───────────────────────────────────────
-        if pdf_file:
-            pdf_bytes = pdf_file.read()
-            computed_hash = hashlib.sha256(pdf_bytes).hexdigest()
-            pdf_file.seek(0)
-
-            if computed_hash != client_hash:
-                return Response(
-                    {
-                        "detail": "Hash PDF incohérent. Le document a peut-être été altéré."
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-        sha256_hash = client_hash
-
-        # ── 2. Vérification de la clé publique ───────────────────────────────
         medecin = request.user
-
         if not hasattr(medecin, "doctorprofile") or not medecin.doctorprofile:
             return Response(
                 {"detail": "Profil médecin introuvable."},
@@ -156,38 +157,26 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
             )
 
         public_key_b64 = medecin.doctorprofile.public_key
-
         if not public_key_b64:
             return Response(
-                {
-                    "detail": "Clé publique PKI absente. Veuillez vous reconnecter pour générer vos clés."
-                },
+                {"detail": "Clé publique PKI absente. Veuillez vous reconnecter pour générer vos clés."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── 3. Vérification PKI (non-répudiation) ────────────────────────────
         try:
             is_valid = verify_rsa_signature(public_key_b64, signature, ordonnance_data)
-        except Exception as e:
-            logger.error(
-                "Erreur technique lors de la vérification de la signature : %s", e
-            )
+        except Exception:
             return Response(
-                {
-                    "detail": "Erreur technique lors de la vérification de la signature. Réessayez."
-                },
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                {"detail": "Signature RSA-PSS mal formée ou clé invalide."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         if not is_valid:
             return Response(
-                {
-                    "detail": "Signature RSA-PSS invalide. Ordonnance rejetée pour non-conformité."
-                },
+                {"detail": "Signature RSA-PSS invalide. Ordonnance rejetée pour non-conformité."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── 4. Validation de la consultation ─────────────────────────────────
         consultation_id = ordonnance_data.get("consultation_id")
         if not consultation_id:
             return Response(
@@ -195,32 +184,22 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        from apps.consultations.models import Consultation
-
         try:
             consultation = Consultation.objects.get(id=consultation_id)
         except Consultation.DoesNotExist:
             return Response(
-                {"detail": "Consultation non trouvée."},
-                status=status.HTTP_404_NOT_FOUND,
+                {"detail": "Consultation non trouvée."}, status=status.HTTP_404_NOT_FOUND
             )
 
         if consultation.medecin_id != medecin.id:
             return Response(
-                {
-                    "detail": "Vous n'êtes pas autorisé à prescrire pour cette consultation."
-                },
+                {"detail": "Vous n'êtes pas autorisé à prescrire pour cette consultation."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if consultation.status not in [
-            Consultation.Status.ACTIVE,
-            Consultation.Status.COMPLETED,
-        ]:
+        if consultation.status not in [Consultation.Status.ACTIVE, Consultation.Status.COMPLETED]:
             return Response(
-                {
-                    "detail": "La consultation n'est pas dans un état valide pour créer une ordonnance."
-                },
+                {"detail": "La consultation n'est pas dans un état valide pour créer une ordonnance."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -230,32 +209,28 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── 5. Création de la prescription ───────────────────────────────────
         prescription = Prescription.objects.create(
             consultation_id=consultation_id,
             medecin=medecin,
             ordonnance_data=ordonnance_data,
             signature=signature,
-            sha256_hash=sha256_hash,
+            sha256_hash=client_hash,
+            signer_public_key=public_key_b64,
             is_valid=is_valid,
             pdf=pdf_file,
         )
 
         log_action(
             medecin,
-            "PRESCRIPTION_CREATED",
+            AuditLog.Action.PRESCRIPTION_CREATED,
             f"Ordonnance #{prescription.id} pour consultation #{consultation_id}",
             request=request,
         )
 
-        # ── 6. Notification WebSocket au pharmacien ───────────────────────────
         channel_layer = get_channel_layer()
         async_to_sync(channel_layer.group_send)(
             f"pharmacien_{prescription.consultation.pharmacien_id}",
-            {
-                "type": "prescription_ready",
-                "hash": sha256_hash,
-            },
+            {"type": "prescription_ready", "hash": client_hash},
         )
 
         return Response(
@@ -265,19 +240,34 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
     @action(
         detail=False,
         methods=["get"],
-        url_path="verify/(?P<hash>[^/.]+)",
-        permission_classes=[permissions.IsAuthenticated],
+        url_path=r"verify/(?P<hash>[^/.]+)",
+        permission_classes=[permissions.IsAuthenticated, IsVerified],
     )
     def verify(self, request, hash=None):
-        """Endpoint pharmacien : retourne ordonnance + clé publique médecin."""
+        """Endpoint sécurisé : retourne ordonnance + clé publique immuable de signature."""
         try:
-            p = Prescription.objects.select_related("medecin__doctorprofile").get(
-                sha256_hash=hash
-            )
+            p = Prescription.objects.select_related(
+                "medecin__doctorprofile", "consultation"
+            ).get(sha256_hash=hash)
         except Prescription.DoesNotExist:
             return Response(
                 {"detail": "Ordonnance introuvable"}, status=status.HTTP_404_NOT_FOUND
             )
+
+        user = request.user
+        is_actor = user.id in (p.medecin_id, p.consultation.pharmacien_id)
+        if not (user.is_superuser or user.role == "ADMIN" or is_actor):
+            return Response(
+                {"detail": "Accès non autorisé à cette ordonnance."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        log_action(
+            user,
+            AuditLog.Action.PRESCRIPTION_VERIFIED,
+            f"Vérification ordonnance #{p.id}",
+            request=request,
+        )
 
         return Response(
             {
@@ -285,6 +275,6 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
                 "signature": p.signature,
                 "sha256_hash": p.sha256_hash,
                 "is_valid": p.is_valid,
-                "medecin_public_key": p.medecin.doctorprofile.public_key,
+                "medecin_public_key": p.signer_public_key or p.medecin.doctorprofile.public_key,
             }
         )
