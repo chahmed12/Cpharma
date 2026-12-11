@@ -1,7 +1,37 @@
-venv/\n__pycache__/\n*.pyc\n.env\ndb.sqlite3\nmedia/\nstaticfiles/
-audit.log
+# Virtual environments
+venv/
+venv_test/
+venv_win/
+.venv/
+
+# Python / Django
+__pycache__/
+*.pyc
+*.pyo
+.ruff_cache/
+db.sqlite3
+backend/db.sqlite3
+media/
+staticfiles/
+.coverage
+htmlcov/
+
+# Environment & Logs
+.env
+backend/.env
+frontend/.env
 *.log
-chapitre3_aide_redaction.md
+audit.log
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Private / Academic drafts
+deliverables/
+docs_private/
+*.docx
+*.pptx
+chapitre*.md
 bugs_audit_report.md
 PROJECT_CONTEXT.md
-.env
