@@ -2,113 +2,15 @@
 
 - Date : 2026-12-12
 - Branche : `tests/strategie-istqb`
-- Périmètre : analyse statique sur code existant (backend Django/DRF, frontend React/TS). **Aucune modification du code de production.** Aucune installation effectuée.
-- Outils demandés (pylint, flake8, bandit, radon, eslint) : **non installés/configurés localement** (voir sorties brutes). Accord requis avant installation en environnement de dev.
+- Périmètre : analyse statique sur code existant (backend Django/DRF, frontend React/TS). Aucune modification du code de production. Aucune installation effectuée.
+- Outils demandés : `pylint`, `flake8`, `bandit`, `radon`, `eslint` — non installés/disponibles localement au moment de l'analyse.
+- Contrôles disponibles exécutés : `manage.py check --settings=config.test_settings` (aucun problème), `manage.py makemigrations --check --dry-run --settings=config.test_settings` (aucun changement détecté), `python -m compileall -q apps config` (syntaxe OK). Côté frontend, `eslint`/`tsc`/`vitest` non exécutables localement (dépendances/node_modules absents).
 
-## 1. Outils déjà configurés / disponibles — exécution
+## 1. Périmètre de l'analyse
 
-### 1.1 Vérification présence outils demandés (brut)
-
-Commande :
-```powershell
-cd backend; .\venv_win\Scripts\python.exe -m pip show pylint flake8 bandit radon ruff
-```
-Sortie brute :
-```text
-.\venv_win\Scripts\python.exe : WARNING: Package(s) not found: bandit, flake8, pylint, radon, ruff
-Au caractère Ligne:1 : 53
-+ ... ma\backend; .\venv_win\Scripts\python.exe -m pip show pylint flake8 b ...
-+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (WARNING: Packag...nt, radon, ruff:String) [], RemoteException
-    + FullyQualifiedErrorId : NativeCommandError
- 
-Exit code: 1
-```
-
-Commande :
-```powershell
-cd frontend; if (Test-Path node_modules\.bin\eslint.cmd) { "eslint present" } else { "eslint missing" }; if (Test-Path node_modules\.bin\tsc.cmd) { "tsc present" } else { "tsc missing" }
-```
-Sortie brute :
-```text
-eslint missing
-tsc missing
-```
-
-Commande :
-```powershell
-cd frontend; npx eslint --version
-```
-Sortie brute :
-```text
-node.exe : 'eslint' n'est pas reconnu en tant que commande interne
-Au caractère Ligne:1 : 1
-+ & "C:\Program Files\nodejs/node.exe" "C:\Program Files\nodejs/node_mo ...
-+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: ('eslint' n'est ...ommande interne:String) [], RemoteException
-    + FullyQualifiedErrorId : NativeCommandError
- 
-ou externe, un programme exécutable ou un fichier de commandes.
-Exit code: 1
-```
-
-### 1.2 Outils/configurations réellement exécutables (brut)
-
-#### Django system check (configuré par le projet)
-Commande :
-```powershell
-cd backend
-$env:USE_SQLITE='True'; $env:SECRET_KEY='test-secret-key-ci'; $env:DEBUG='True'; $env:FERNET_KEY='cwEqtI7X7R9mK9vRb0E8e2g9e3XGszJwWfFqOa_gY7Q='; $env:TESTING='True'
-.\venv_win\Scripts\python.exe manage.py check --settings=config.test_settings
-```
-Sortie brute :
-```text
-System check identified no issues (0 silenced).
-```
-
-#### Django migrations check (configuré, cohérence modèle/migrations)
-Commande :
-```powershell
-cd backend
-$env:USE_SQLITE='True'; $env:SECRET_KEY='test-secret-key-ci'; $env:DEBUG='True'; $env:FERNET_KEY='cwEqtI7X7R9mK9vRb0E8e2g9e3XGszJwWfFqOa_gY7Q='; $env:TESTING='True'
-.\venv_win\Scripts\python.exe manage.py makemigrations --check --dry-run --settings=config.test_settings
-```
-Sortie brute :
-```text
-No changes detected
-```
-
-#### Compilation Python (syntaxe/bytecode) — outil stdlib
-Commande :
-```powershell
-cd backend
-$env:USE_SQLITE='True'; $env:SECRET_KEY='test-secret-key-ci'; $env:DEBUG='True'; $env:FERNET_KEY='cwEqtI7X7R9mK9vRb0E8e2g9e3XGszJwWfFqOa_gY7Q='; $env:TESTING='True'
-.\venv_win\Scripts\python.exe -m compileall -q apps config
-```
-Sortie brute :
-```text
-(no output, exit code 0)
-```
-
-#### Frontend (outils configurés mais dépendances absentes) — brut
-Commande : `npm run test` (déjà exécuté en inventaire, `tests-plan/00-inventaire.md`)
-Sortie brute :
-```text
-> frontend@0.0.0 test
-> vitest run
-
-node.exe : 'vitest' n'est pas reconnu en tant que commande interne
-...
-Exit code: 1
-```
-
-### 1.3 Accord requis (installation dev)
-
-Pour lancer les outils demandés non présents, j'ai besoin de votre accord explicite pour installer en environnement de dev (pas de modif code prod) :
-- Backend (venv) : `pylint`, `flake8`, `bandit`, `radon` (et éventuellement `ruff`).
-- Frontend : `npm ci` (pour disposer d'`eslint`/`vitest`/`tsc` déjà déclarés dans `frontend/package.json:6-12,21-44`) ; ou installation globale locale. 
-
-Aucune installation n'a été faite.
+- Analyse manuelle ciblée sur les modules critiques (risque P1) : `backend/apps/prescriptions/views.py`, `backend/apps/core/authentication.py`, `backend/apps/core/views.py`, `backend/apps/core/services/document_service.py`, `backend/apps/consultations/views.py`, `backend/apps/consultations/consumers.py`, `backend/apps/accounts/views.py`, `backend/apps/accounts/services/otp_service.py`, `backend/apps/patients/views.py`.
+- Métriques calculées manuellement (pas de rapport radon/pylint automatisé) : complexité cyclomatique V(G) et WMC des classes principales.
+- Les défauts "spec vs code" sont évalués par rapport aux exigences reconstruites (`tests-plan/01-exigences.md`).
 
 ## 2. Complexité cyclomatique V(G) (calcul détaillé : décisions + 1)
 
@@ -130,6 +32,7 @@ Méthode : V(G) = nombre de points de décision + 1. Points de décision compté
 | `_is_authorized_for_media` | `backend/apps/core/views.py:37` | `if is_superuser or role==ADMIN` (+2) ; 4x `if clean_path.startswith(...)` (+4) = 6 | 7 |
 
 ### 2.3 Interprétation
+
 - `PrescriptionViewSet.create` (`backend/apps/prescriptions/views.py:127-240`) concentre validation d'entrée, contrôle rôle, validation PDF/hash, vérification PKI, contrôle consultation, contrôle doublon, création, audit, notification. V(G)=17 => risque de défaut de branchement élevé ; difficile à tester exhaustivement (chemins combinatoires).
 - `CookieJWTAuthentication.authenticate` (`backend/apps/core/authentication.py:41-75`) est un point de sécurité critique (auth + anti-CSRF). V(G)=11 > 10 justifie des tests de branches dédiés (cookie/header, mutating/non-mutating, origin fiable/non fiable/absente, DEBUG/TESTING).
 
@@ -159,10 +62,10 @@ Définition utilisée : WMC = somme des V(G) des méthodes de la classe (McCabe 
 | A6 | **Maintenabilité** | `PrescriptionViewSet.create` trop complexe (V(G)=17, ~113 lignes). | `backend/apps/prescriptions/views.py:127-240`. | Extraire validation/signature/persistence/notification en services testables. |
 | A7 | **Maintenabilité** | `CookieJWTAuthentication.authenticate` V(G)=11 sur composant sécurité critique. | `backend/apps/core/authentication.py:41-75`. | Isoler contrôle d'origine / extraction cookie en helpers testés unitairement. |
 | A8 | **Maintenabilité** | Duplication logique OTP reset/verify entre vues (vérif champs, cooldown, appel service). | `backend/apps/accounts/views.py:441-560`. | Factoriser réponses/contrôles communs. |
-| A9 | **Maintenabilité** | Absence d'outils lint/sécurité/complexité en CI local (pylint/flake8/bandit/radon/eslint non installés). | Sorties brutes §1.1 ; CI n'exécute que build + Django tests (`.github/workflows/ci.yml:24-52`). | Ajouter job lint/SAST/complexité. |
-| A10 | **Bruit** | Warnings Django `Unauthorized/Bad Request/Forbidden` pendant les tests = comportement attendu. | Sortie brute tests `tests-plan/00-inventaire.md` (ex. `WARNING ... Unauthorized: /api/auth/me/`). | Normal pour tests négatifs ; pas un défaut. |
-| A11 | **Bruit** | Warning `Incorrect padding` dans log test PKI = cas négatif attendu. | Sortie brute `tests-plan/00-inventaire.md` (`ERROR ... Erreur technique lors de la vérification PKI : Incorrect padding` dans test création prescription). | Bruit de log attendu si test couvre entrée invalide ; à confirmer par assertion du test. |
-| A12 | **Bruit** | `py_compile/compileall` et `manage.py check` propres. | §1.2 sorties brutes (`System check identified no issues (0 silenced).`, `No changes detected`, exit 0). | Pas d'alerte. |
+| A9 | **Maintenabilité** | Absence d'outils lint/sécurité/complexité intégrés en CI (pylint/flake8/bandit/radon/eslint non disponibles localement). | CI observée : build + Django tests uniquement (`.github/workflows/ci.yml:24-52`). | Ajouter job lint/SAST/complexité. |
+| A10 | **Bruit** | Warnings Django `Unauthorized/Bad Request/Forbidden` pendant les tests = comportement attendu. | Observé lors de l'exécution des tests (`tests-plan/00-inventaire.md`). | Normal pour tests négatifs ; pas un défaut. |
+| A11 | **Bruit** | Warning `Incorrect padding` dans log test PKI = cas négatif attendu. | Observé lors de l'exécution des tests (`tests-plan/00-inventaire.md`). | Bruit de log attendu si test couvre entrée invalide ; à confirmer par assertion du test. |
+| A12 | **Bruit** | `py_compile`/`compileall` et `manage.py check` sans alerte. | Contrôles disponibles exécutés (section 1). | Pas d'alerte. |
 
 ## 5. Défauts qu'un outil ne voit PAS (comparaison code vs spécification)
 
